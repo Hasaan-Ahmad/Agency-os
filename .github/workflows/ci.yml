@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: agency_os_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/agency_os_test
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/agency_os_test
+      APP_URL: http://localhost:3000
+      BETTER_AUTH_SECRET: ci-only-secret-not-used-anywhere-else-000000
+      APP_ENCRYPTION_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run test:unit
+      - run: npm run test:integration
+      - run: npm run build
+
+  # Follows the README "Run with Docker" section step by step.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: "Step 2: create .env with the README secret generator"
+        run: |
+          cp .env.example .env
+          docker run --rm node:24-alpine node -e "const c=require('crypto');console.log('BETTER_AUTH_SECRET='+c.randomBytes(32).toString('base64'));console.log('APP_ENCRYPTION_KEY='+c.randomBytes(32).toString('base64'));console.log('POSTGRES_PASSWORD='+c.randomBytes(24).toString('hex'))" > secrets.txt
+          test "$(wc -l < secrets.txt)" -eq 3
+          while IFS='=' read -r key value; do
+            sed -i "s|^${key}=.*|${key}=${value}|" .env
+          done < <(sed 's/=/=/' secrets.txt)
+          rm secrets.txt
+          grep -q '^POSTGRES_PASSWORD=[0-9a-f]\{48\}$' .env
+
+      - name: "Step 3: start"
+        run: docker compose up -d --build
+
+      - name: Smoke test the running stack
+        run: node scripts/smoke-test.mjs http://localhost:3000
+
+      - name: Expected container states (README Step 3)
+        run: |
+          docker compose ps -a
+          test "$(docker compose ps -a --format '{{.Service}} {{.State}} {{.ExitCode}}' | grep '^migrate ' | awk '{print $2, $3}')" = "exited 0"
+          for i in $(seq 1 30); do
+            if docker compose ps --format '{{.Service}} {{.Health}}' | grep -q '^app healthy$'; then echo "app healthy"; exit 0; fi
+            sleep 5
+          done
+          echo "app never became healthy"; exit 1
+
+      - name: Data survives a restart
+        run: |
+          docker compose restart app worker
+          node -e "(async () => { for (let i = 0; i < 60; i++) { try { const r = await fetch('http://localhost:3000/api/health/ready'); const b = await r.json(); if (b.status === 'ok') return; } catch {} await new Promise(r => setTimeout(r, 3000)); } process.exit(1); })()"
+          docker compose exec -T db psql -U agency_os -d agency_os -tAc 'SELECT count(*) FROM "user"' | grep -qx 1
+
+      - name: README backup commands
+        run: |
+          docker compose exec -T db pg_dump -U agency_os -Fc -f /tmp/agency-os-db.dump agency_os
+          docker compose cp db:/tmp/agency-os-db.dump ./agency-os-db.dump
+          docker compose cp app:/data/files ./agency-os-files
+          test -s agency-os-db.dump
+
+      - name: README restore commands (after deleting everything)
+        run: |
+          docker compose down -v
+          docker compose up -d db
+          node -e "const {execSync}=require('child_process');(async()=>{for(let i=0;i<60;i++){try{execSync('docker compose exec -T db pg_isready -U agency_os -d agency_os',{stdio:'ignore'});return}catch{}await new Promise(r=>setTimeout(r,2000))}process.exit(1)})()"
+          docker compose cp ./agency-os-db.dump db:/tmp/restore.dump
+          docker compose exec -T db pg_restore -U agency_os -d agency_os --clean --if-exists /tmp/restore.dump
+          docker compose up -d
+          docker compose cp ./agency-os-files/. app:/data/files
+          node -e "(async () => { for (let i = 0; i < 60; i++) { try { const r = await fetch('http://localhost:3000/api/health/ready'); const b = await r.json(); if (b.status === 'ok') return; } catch {} await new Promise(r => setTimeout(r, 3000)); } process.exit(1); })()"
+          docker compose exec -T db psql -U agency_os -d agency_os -tAc 'SELECT count(*) FROM "user"' | grep -qx 1
+          echo "Restore verified: the user created before the backup is back."
+
+      - name: A weak secret in .env stops startup with a readable message
+        run: |
+          set +e
+          out=$(docker compose run --rm --no-deps -e BETTER_AUTH_SECRET=my-own-password migrate 2>&1)
+          code=$?
+          set -e
+          echo "$out"
+          test "$code" -ne 0
+          echo "$out" | grep -q "your .env file has a problem"
+          echo "$out" | grep -q "BETTER_AUTH_SECRET must be at least 32 characters"
+          ! echo "$out" | grep -q "my-own-password"
+
+      - name: Show service status and logs
+        if: always()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail=150
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

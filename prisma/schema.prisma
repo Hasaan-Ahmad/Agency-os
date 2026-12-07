@@ -1,0 +1,999 @@
+// Agency OS database schema.
+// See Architecture.md §11 (database) and §13 (invariants).
+// Tenant-owned relations use composite foreign keys (workspaceId, id) so that a
+// record in one workspace can never reference a record in another (Architecture §11.4, INV-01).
+// Optional references are composite too: PostgreSQL skips the check while the
+// referencing column is NULL (MATCH SIMPLE), and enforces the workspace when set.
+// CHECK constraints, partial unique indexes, trigram indexes and triggers that
+// Prisma cannot express live in hand-written SQL (prisma/migrations/*_constraints).
+// When generating a new migration, review the SQL so it does not drop them.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Better Auth (authentication, organizations = workspaces)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model User {
+  id            String       @id
+  name          String
+  email         String       @unique
+  emailVerified Boolean      @default(false)
+  image         String?
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+  sessions      Session[]
+  accounts      Account[]
+  members       Member[]
+  invitations   Invitation[]
+
+  @@map("user")
+}
+
+model Session {
+  id                   String   @id
+  expiresAt            DateTime
+  token                String   @unique
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+  ipAddress            String?
+  userAgent            String?
+  userId               String
+  user                 User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  activeOrganizationId String?
+
+  @@index([userId])
+  @@map("session")
+}
+
+model Account {
+  id                    String    @id
+  accountId             String
+  providerId            String
+  userId                String
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([userId])
+  @@map("account")
+}
+
+model Verification {
+  id         String   @id
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+  @@map("verification")
+}
+
+model RateLimit {
+  id          String @id
+  key         String @unique
+  count       Int
+  lastRequest BigInt
+
+  @@map("rateLimit")
+}
+
+/// A workspace. Better Auth calls it an organization.
+model Organization {
+  id          String       @id
+  name        String
+  slug        String       @unique
+  logo        String?
+  createdAt   DateTime
+  metadata    String?
+  members     Member[]
+  invitations Invitation[]
+
+  settings          WorkspaceSettings?
+  companies         Company[]
+  contacts          Contact[]
+  clients           Client[]
+  leads             Lead[]
+  pipelines         Pipeline[]
+  pipelineStages    PipelineStage[]
+  deals             Deal[]
+  dealStageHistory  DealStageHistory[]
+  activityTypes     ActivityType[]
+  activities        Activity[]
+  activityLinks     ActivityAssociation[]
+  tasks             Task[]
+  marketingAccounts MarketingAccount[]
+  datasets          Dataset[]
+  contentItems      ContentItem[]
+  observations      MetricObservation[]
+  importBatches     ImportBatch[]
+  importRows        ImportRow[]
+  mappingTemplates  MappingTemplate[]
+  files             FileObject[]
+  auditEvents       AuditEvent[]
+  outboxEvents      OutboxEvent[]
+
+  @@map("organization")
+}
+
+model Member {
+  id             String       @id
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role           String       @default("member")
+  createdAt      DateTime
+
+  @@index([organizationId])
+  @@index([userId])
+  @@map("member")
+}
+
+model Invitation {
+  id             String       @id
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  email          String
+  role           String?
+  status         String       @default("pending")
+  expiresAt      DateTime
+  createdAt      DateTime     @default(now())
+  inviterId      String
+  user           User         @relation(fields: [inviterId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([email])
+  @@map("invitation")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Reference data (seeded, shared by all workspaces, no tenant data)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// ISO 4217 currencies.
+model Currency {
+  code       String  @id @db.Char(3)
+  name       String
+  minorUnits Int
+  symbol     String?
+
+  @@map("currency")
+}
+
+enum MetricUnit {
+  COUNT
+  SECONDS
+  CURRENCY
+  RATIO
+  PERCENT
+}
+
+enum MetricAggregation {
+  SUM
+  NON_ADDITIVE
+  WEIGHTED_MEAN
+  LAST_VALUE
+  MAX
+}
+
+/// Canonical metric catalog (Architecture §11.7, INV-11, INV-15).
+model MetricDefinition {
+  key             String            @id
+  label           String
+  unit            MetricUnit
+  aggregation     MetricAggregation
+  weightMetricKey String?
+  description     String
+
+  observations MetricObservation[]
+
+  @@map("metric_definition")
+}
+
+/// Canonical traffic-source taxonomy. Raw labels are kept on observations.
+model TrafficSource {
+  key   String @id
+  label String
+
+  observations MetricObservation[]
+
+  @@map("traffic_source")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Workspace configuration
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum WorkspaceKind {
+  PERSONAL
+  BUSINESS
+}
+
+model WorkspaceSettings {
+  workspaceId     String        @id
+  workspace       Organization  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  kind            WorkspaceKind @default(BUSINESS)
+  timezone        String        @default("UTC")
+  defaultCurrency String        @db.Char(3)
+  locale          String        @default("en-US")
+  version         Int           @default(0)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@map("workspace_settings")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CRM records (Architecture §13.1)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Company {
+  id          String       @id @default(uuid(7)) @db.Uuid
+  workspaceId String
+  workspace   Organization @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  name        String
+  /// Normalized (lowercase, no www.). Unique per workspace among non-deleted rows (INV-09).
+  domain      String?
+  website     String?
+  industry    String?
+  sizeBand    String?
+  phone       String?
+  address     String?
+  ownerUserId String?
+  notes       String?
+  archivedAt  DateTime?
+  deletedAt   DateTime?
+  version     Int          @default(0)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  contacts      Contact[]
+  client        Client?
+  deals         Deal[]
+  convertedFrom Lead[]                @relation("LeadConvertedCompany")
+  activityLinks ActivityAssociation[]
+  tasks         Task[]
+
+  @@unique([workspaceId, id])
+  @@index([workspaceId, name])
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "company_name_trgm")
+  @@map("company")
+}
+
+model Contact {
+  id              String       @id @default(uuid(7)) @db.Uuid
+  workspaceId     String
+  workspace       Organization @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  firstName       String
+  lastName        String?
+  email           String?
+  /// Lowercased and trimmed. Unique per workspace among non-deleted rows (INV-09).
+  emailNormalized String?
+  phone           String?
+  jobTitle        String?
+  companyId       String?      @db.Uuid
+  company         Company?     @relation(fields: [workspaceId, companyId], references: [workspaceId, id], onDelete: NoAction)
+  ownerUserId     String?
+  notes           String?
+  archivedAt      DateTime?
+  deletedAt       DateTime?
+  version         Int          @default(0)
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  client        Client?
+  deals         Deal[]
+  convertedFrom Lead[]                @relation("LeadConvertedContact")
+  activityLinks ActivityAssociation[]
+  tasks         Task[]
+
+  @@unique([workspaceId, id])
+  @@index([workspaceId, lastName, firstName])
+  @@index([workspaceId, companyId])
+  @@map("contact")
+}
+
+enum ClientStatus {
+  ACTIVE
+  PAUSED
+  FORMER
+}
+
+/// The client relationship: a company OR an individual contact the workspace serves (INV-07).
+model Client {
+  id                   String       @id @default(uuid(7)) @db.Uuid
+  workspaceId          String
+  workspace            Organization @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  companyId            String?      @db.Uuid
+  company              Company?     @relation(fields: [workspaceId, companyId], references: [workspaceId, id], onDelete: NoAction)
+  contactId            String?      @db.Uuid
+  contact              Contact?     @relation(fields: [workspaceId, contactId], references: [workspaceId, id], onDelete: NoAction)
+  status               ClientStatus @default(ACTIVE)
+  clientSince          DateTime?    @db.Date
+  accountManagerUserId String?
+  notes                String?
+  createdAt            DateTime     @default(now())
+  updatedAt            DateTime     @updatedAt
+
+  deals             Deal[]
+  marketingAccounts MarketingAccount[]
+  activityLinks     ActivityAssociation[]
+  tasks             Task[]
+
+  @@unique([workspaceId, id])
+  /// At most one client per company or contact (INV-07).
+  @@unique([workspaceId, companyId])
+  @@unique([workspaceId, contactId])
+  @@map("client")
+}
+
+enum LeadSource {
+  WEBSITE_FORM
+  REFERRAL
+  SOCIAL
+  EVENT
+  IMPORT
+  MANUAL
+  OTHER
+}
+
+enum LeadStatus {
+  NEW
+  WORKING
+  CONVERTED
+  DISQUALIFIED
+}
+
+/// Unqualified prospect, kept apart from canonical contacts until conversion (§13.1).
+model Lead {
+  id                 String       @id @default(uuid(7)) @db.Uuid
+  workspaceId        String
+  workspace          Organization @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  fullName           String
+  email              String?
+  phone              String?
+  companyName        String?
+  source             LeadSource   @default(MANUAL)
+  sourceDetail       String?
+  status             LeadStatus   @default(NEW)
+  disqualifyReason   String?
+  ownerUserId        String?
+  notes              String?
+  convertedAt        DateTime?
+  convertedById      String?
+  /// INV-08: conversion links are immutable (enforced by trigger).
+  convertedContactId String?      @db.Uuid
+  convertedContact   Contact?     @relation("LeadConvertedContact", fields: [workspaceId, convertedContactId], references: [workspaceId, id], onDelete: NoAction)
+  convertedCompanyId String?      @db.Uuid
+  convertedCompany   Company?     @relation("LeadConvertedCompany", fields: [workspaceId, convertedCompanyId], references: [workspaceId, id], onDelete: NoAction)
+  convertedDealId    String?      @db.Uuid
+  convertedDeal      Deal?        @relation("LeadConvertedDeal", fields: [workspaceId, convertedDealId], references: [workspaceId, id], onDelete: NoAction)
+  deletedAt          DateTime?
+  version            Int          @default(0)
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+
+  sourceOfDeals Deal[]                @relation("DealFromLead")
+  activityLinks ActivityAssociation[]
+  tasks         Task[]
+
+  @@unique([workspaceId, id])
+  @@index([workspaceId, status, createdAt])
+  @@map("lead")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Pipelines and deals (Architecture §13.2)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Pipeline {
+  id          String       @id @default(uuid(7)) @db.Uuid
+  workspaceId String
+  workspace   Organization @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  name        String
+  isDefault   Boolean      @default(false)
+  currency    String       @db.Char(3)
+  archivedAt  DateTime?
+  version     Int          @default(0)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  stages PipelineStage[]
+  deals  Deal[]
+
+  @@unique([workspaceId, id])
+  @@map("pipeline")
+}
+
+enum StageKind {
+  OPEN
+  WON
+  LOST
+}
+
+model PipelineStage {
+  id                 String       @id @default(uuid(7)) @db.Uuid
+  workspaceId        String
+  workspace          Organization @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  pipelineId         String       @db.Uuid
+  pipeline           Pipeline     @relation(fields: [workspaceId, pipelineId], references: [workspaceId, id], onDelete: Cascade)
+  name               String
+  position           Int
+  /// INV-05: exactly one WON and one LOST stage per pipeline; kind fixed while deals exist.
+  kind               StageKind    @default(OPEN)
+  probabilityPercent Int?
+  createdAt          DateTime     @default(now())
+
+  deals Deal[]
+
+  @@unique([workspaceId, id])
+  /// Target of deal(pipelineId, stageId): a deal's stage belongs to its pipeline (INV-02).
+  @@unique([pipelineId, id])
+  @@index([pipelineId, position])
+  @@map("pipeline_stage")
+}
+
+enum DealStatus {
+  OPEN
+  WON
+  LOST
+}
+
+model Deal {
+  id                String        @id @default(uuid(7)) @db.Uuid
+  workspaceId       String
+  workspace         Organization  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  pipelineId        String        @db.Uuid
+  pipeline          Pipeline      @relation(fields: [workspaceId, pipelineId], references: [workspaceId, id], onDelete: NoAction)
+  stageId           String        @db.Uuid
+  stage             PipelineStage @relation(fields: [pipelineId, stageId], references: [pipelineId, id], onDelete: NoAction)
+  title             String
+  valueAmount       Decimal?      @db.Decimal(19, 4)
+  currency          String        @db.Char(3)
+  expectedCloseDate DateTime?     @db.Date
+  ownerUserId       String?
+  companyId         String?       @db.Uuid
+  company           Company?      @relation(fields: [workspaceId, companyId], references: [workspaceId, id], onDelete: NoAction)
+  primaryContactId  String?       @db.Uuid
+  primaryContact    Contact?      @relation(fields: [workspaceId, primaryContactId], references: [workspaceId, id], onDelete: NoAction)
+  clientId          String?       @db.Uuid
+  client            Client?       @relation(fields: [workspaceId, clientId], references: [workspaceId, id], onDelete: NoAction)
+  leadId            String?       @db.Uuid
+  lead              Lead?         @relation("DealFromLead", fields: [workspaceId, leadId], references: [workspaceId, id], onDelete: NoAction)
+  /// Fractional index key, compared byte-wise (collation "C").
+  boardRank         String
+  /// INV-03: derived from the stage kind, stored for indexing.
+  status            DealStatus    @default(OPEN)
+  wonAt             DateTime?
+  lostAt            DateTime?
+  lostReason        String?
+  stageEnteredAt    DateTime      @default(now())
+  notes             String?
+  version           Int           @default(0)
+  archivedAt        DateTime?
+  deletedAt         DateTime?
+  createdById       String
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  history       DealStageHistory[]
+  convertedFrom Lead[]                @relation("LeadConvertedDeal")
+  activityLinks ActivityAssociation[]
+  tasks         Task[]
+
+  @@unique([workspaceId, id])
+  @@index([workspaceId, pipelineId, stageId, boardRank])
+  @@index([workspaceId, status, ownerUserId])
+  @@index([workspaceId, wonAt])
+  @@index([title(ops: raw("gin_trgm_ops"))], type: Gin, map: "deal_title_trgm")
+  @@map("deal")
+}
+
+enum StageChangeSource {
+  CREATE
+  BOARD
+  FORM
+  REOPEN
+  CONVERSION
+}
+
+/// Append-only (INV-04): one row per stage change, in the same transaction.
+model DealStageHistory {
+  id                  String            @id @default(uuid(7)) @db.Uuid
+  workspaceId         String
+  workspace           Organization      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  dealId              String            @db.Uuid
+  deal                Deal              @relation(fields: [workspaceId, dealId], references: [workspaceId, id], onDelete: Cascade)
+  fromStageId         String?           @db.Uuid
+  toStageId           String            @db.Uuid
+  fromStatus          DealStatus?
+  toStatus            DealStatus
+  valueAmountAtChange Decimal?          @db.Decimal(19, 4)
+  currency            String            @db.Char(3)
+  changedById         String?
+  changedAt           DateTime          @default(now())
+  source              StageChangeSource
+
+  @@index([dealId, changedAt])
+  @@map("deal_stage_history")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Activities and tasks (Architecture §13.5, §13.6)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model ActivityType {
+  id          String       @id @default(uuid(7)) @db.Uuid
+  workspaceId String
+  workspace   Organization @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  key         String
+  label       String
+  isSystem    Boolean      @default(false)
+  archivedAt  DateTime?
+  createdAt   DateTime     @default(now())
+
+  activities Activity[]
+
+  @@unique([workspaceId, id])
+  @@unique([workspaceId, key])
+  @@map("activity_type")
+}
+
+enum ActivitySource {
+  USER
+  SYSTEM
+  INTEGRATION
+}
+
+model Activity {
+  id              String         @id @default(uuid(7)) @db.Uuid
+  workspaceId     String
+  workspace       Organization   @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  typeId          String         @db.Uuid
+  type            ActivityType   @relation(fields: [workspaceId, typeId], references: [workspaceId, id], onDelete: NoAction)
+  occurredAt      DateTime
+  durationMinutes Int?
+  subject         String
+  description     String?
+  createdById     String?
+  source          ActivitySource @default(USER)
+  nextActionText  String?
+  nextActionDue   DateTime?      @db.Date
+  editedAt        DateTime?
+  deletedAt       DateTime?
+  createdAt       DateTime       @default(now())
+
+  associations ActivityAssociation[]
+  tasks        Task[]
+
+  @@unique([workspaceId, id])
+  @@index([workspaceId, occurredAt(sort: Desc)])
+  @@map("activity")
+}
+
+/// Exactly one target per row (CHECK). An activity has ≥ 1 association (INV-20).
+model ActivityAssociation {
+  id          String       @id @default(uuid(7)) @db.Uuid
+  workspaceId String
+  workspace   Organization @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  activityId  String       @db.Uuid
+  activity    Activity     @relation(fields: [workspaceId, activityId], references: [workspaceId, id], onDelete: Cascade)
+  companyId   String?      @db.Uuid
+  company     Company?     @relation(fields: [workspaceId, companyId], references: [workspaceId, id], onDelete: NoAction)
+  contactId   String?      @db.Uuid
+  contact     Contact?     @relation(fields: [workspaceId, contactId], references: [workspaceId, id], onDelete: NoAction)
+  dealId      String?      @db.Uuid
+  deal        Deal?        @relation(fields: [workspaceId, dealId], references: [workspaceId, id], onDelete: NoAction)
+  leadId      String?      @db.Uuid
+  lead        Lead?        @relation(fields: [workspaceId, leadId], references: [workspaceId, id], onDelete: NoAction)
+  clientId    String?      @db.Uuid
+  client      Client?      @relation(fields: [workspaceId, clientId], references: [workspaceId, id], onDelete: NoAction)
+
+  @@index([workspaceId, companyId])
+  @@index([workspaceId, contactId])
+  @@index([workspaceId, dealId])
+  @@index([workspaceId, leadId])
+  @@index([workspaceId, clientId])
+  @@index([activityId])
+  @@map("activity_association")
+}
+
+enum TaskPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum TaskStatus {
+  OPEN
+  COMPLETED
+  CANCELLED
+}
+
+/// Date-only (dueDate) or timed (dueAt) — INV-23. At most one related record (CHECK).
+model Task {
+  id               String       @id @default(uuid(7)) @db.Uuid
+  workspaceId      String
+  workspace        Organization @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  title            String
+  description      String?
+  priority         TaskPriority @default(NORMAL)
+  status           TaskStatus   @default(OPEN)
+  dueDate          DateTime?    @db.Date
+  dueAt            DateTime?
+  assigneeUserId   String?
+  createdById      String
+  completedAt      DateTime?
+  completedById    String?
+  companyId        String?      @db.Uuid
+  company          Company?     @relation(fields: [workspaceId, companyId], references: [workspaceId, id], onDelete: NoAction)
+  contactId        String?      @db.Uuid
+  contact          Contact?     @relation(fields: [workspaceId, contactId], references: [workspaceId, id], onDelete: NoAction)
+  dealId           String?      @db.Uuid
+  deal             Deal?        @relation(fields: [workspaceId, dealId], references: [workspaceId, id], onDelete: NoAction)
+  leadId           String?      @db.Uuid
+  lead             Lead?        @relation(fields: [workspaceId, leadId], references: [workspaceId, id], onDelete: NoAction)
+  clientId         String?      @db.Uuid
+  client           Client?      @relation(fields: [workspaceId, clientId], references: [workspaceId, id], onDelete: NoAction)
+  originActivityId String?      @db.Uuid
+  originActivity   Activity?    @relation(fields: [workspaceId, originActivityId], references: [workspaceId, id], onDelete: NoAction)
+  version          Int          @default(0)
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  @@unique([workspaceId, id])
+  @@index([workspaceId, assigneeUserId, status, dueDate])
+  @@index([workspaceId, status, dueAt])
+  @@map("task")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Marketing analytics (Architecture §13.4, §17)
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum MarketingPlatform {
+  WEBSITE
+  INSTAGRAM
+  FACEBOOK
+  TIKTOK
+  YOUTUBE
+  LINKEDIN
+  X
+  NEWSLETTER
+  STORE
+  OTHER
+}
+
+model MarketingAccount {
+  id                String            @id @default(uuid(7)) @db.Uuid
+  workspaceId       String
+  workspace         Organization      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  name              String
+  platform          MarketingPlatform
+  handleOrUrl       String?
+  /// Null = the workspace's own marketing.
+  clientId          String?           @db.Uuid
+  client            Client?           @relation(fields: [workspaceId, clientId], references: [workspaceId, id], onDelete: NoAction)
+  reportingTimezone String?
+  currency          String?           @db.Char(3)
+  archivedAt        DateTime?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  datasets     Dataset[]
+  contentItems ContentItem[]
+  observations MetricObservation[]
+
+  @@unique([workspaceId, id])
+  @@map("marketing_account")
+}
+
+enum Grain {
+  DAY
+  WEEK
+  MONTH
+  PERIOD
+  LIFETIME
+}
+
+/// A logical stream of observations for one account (for example "acme.com daily traffic").
+model Dataset {
+  id                 String           @id @default(uuid(7)) @db.Uuid
+  workspaceId        String
+  workspace          Organization     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  marketingAccountId String           @db.Uuid
+  marketingAccount   MarketingAccount @relation(fields: [workspaceId, marketingAccountId], references: [workspaceId, id], onDelete: Cascade)
+  name               String
+  adapterId          String
+  description        String?
+  createdAt          DateTime         @default(now())
+
+  batches      ImportBatch[]
+  observations MetricObservation[]
+
+  @@unique([workspaceId, id])
+  @@unique([marketingAccountId, name])
+  @@map("dataset")
+}
+
+enum ContentType {
+  PAGE
+  POST
+  REEL
+  STORY
+  VIDEO
+  SHORT
+  CAROUSEL
+  EMAIL
+  PRODUCT
+  OTHER
+}
+
+model ContentItem {
+  id                 String           @id @default(uuid(7)) @db.Uuid
+  workspaceId        String
+  workspace          Organization     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  marketingAccountId String           @db.Uuid
+  marketingAccount   MarketingAccount @relation(fields: [workspaceId, marketingAccountId], references: [workspaceId, id], onDelete: Cascade)
+  /// Platform post ID, or the canonical URL (§13.4).
+  externalKey        String
+  url                String?
+  /// Untrusted text from the source; always rendered escaped.
+  title              String?
+  contentType        ContentType      @default(OTHER)
+  publishedAt        DateTime?        @db.Date
+  firstSeenBatchId   String?          @db.Uuid
+  createdAt          DateTime         @default(now())
+
+  observations MetricObservation[]
+
+  @@unique([workspaceId, id])
+  @@unique([marketingAccountId, externalKey])
+  @@map("content_item")
+}
+
+enum ObservationOrigin {
+  IMPORT
+  MANUAL
+  CONNECTOR
+}
+
+/// One value of one canonical metric for one period (INV-10..INV-17).
+/// Natural key (account, dataset, metric, content, period, traffic source, raw
+/// source label, geography) is unique among current rows (superseded_at IS NULL),
+/// enforced by a partial unique index with NULLS NOT DISTINCT (INV-12).
+/// Rows with no dimension are account totals. Geography is kept exactly at the
+/// level the source reported (INV-16).
+model MetricObservation {
+  id                  String            @id @default(uuid(7)) @db.Uuid
+  workspaceId         String
+  workspace           Organization      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  marketingAccountId  String            @db.Uuid
+  marketingAccount    MarketingAccount  @relation(fields: [workspaceId, marketingAccountId], references: [workspaceId, id], onDelete: Cascade)
+  datasetId           String            @db.Uuid
+  dataset             Dataset           @relation(fields: [workspaceId, datasetId], references: [workspaceId, id], onDelete: Cascade)
+  metricKey           String
+  metric              MetricDefinition  @relation(fields: [metricKey], references: [key])
+  contentItemId       String?           @db.Uuid
+  contentItem         ContentItem?      @relation(fields: [workspaceId, contentItemId], references: [workspaceId, id], onDelete: Cascade)
+  periodStart         DateTime          @db.Date
+  periodEnd           DateTime          @db.Date
+  grain               Grain
+  trafficSourceKey    String?
+  trafficSource       TrafficSource?    @relation(fields: [trafficSourceKey], references: [key])
+  sourceLabel         String?
+  geoCountry          String?           @db.Char(2)
+  geoRegion           String?
+  geoCity             String?
+  value               Decimal           @db.Decimal(24, 6)
+  currency            String?           @db.Char(3)
+  origin              ObservationOrigin
+  importBatchId       String?           @db.Uuid
+  importBatch         ImportBatch?      @relation("BatchObservations", fields: [workspaceId, importBatchId], references: [workspaceId, id], onDelete: Cascade)
+  enteredById         String?
+  supersededAt        DateTime?
+  supersededByBatchId String?           @db.Uuid
+  createdAt           DateTime          @default(now())
+
+  @@unique([workspaceId, id])
+  @@index([importBatchId])
+  @@index([supersededByBatchId])
+  @@map("metric_observation")
+}
+
+enum ImportStatus {
+  NEEDS_MAPPING
+  IN_REVIEW
+  COMPLETED
+  FAILED
+  CANCELLED
+  REVERTED
+}
+
+enum ConflictPolicy {
+  SUPERSEDE
+  KEEP_EXISTING
+}
+
+model ImportBatch {
+  id                 String         @id @default(uuid(7)) @db.Uuid
+  workspaceId        String
+  workspace          Organization   @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  datasetId          String?        @db.Uuid
+  dataset            Dataset?       @relation(fields: [workspaceId, datasetId], references: [workspaceId, id], onDelete: Cascade)
+  fileId             String?        @db.Uuid
+  file               FileObject?    @relation(fields: [workspaceId, fileId], references: [workspaceId, id], onDelete: NoAction)
+  fileName           String
+  fileSha256         String
+  adapterId          String?
+  adapterVersion     String?
+  /// Detected structure: headers, delimiter, encoding, sample rows.
+  structure          Json
+  mapping            Json?
+  status             ImportStatus   @default(NEEDS_MAPPING)
+  conflictPolicy     ConflictPolicy @default(SUPERSEDE)
+  rowsTotal          Int            @default(0)
+  rowsAccepted       Int            @default(0)
+  rowsRejected       Int            @default(0)
+  rowsSkipped        Int            @default(0)
+  obsNew             Int            @default(0)
+  obsUnchanged       Int            @default(0)
+  obsConflicting     Int            @default(0)
+  obsInFileDuplicate Int            @default(0)
+  obsCommitted       Int            @default(0)
+  obsSuperseded      Int            @default(0)
+  /// Preview summary (per-metric counts, date span, conflict samples).
+  preview            Json?
+  error              String?
+  createdById        String
+  createdAt          DateTime       @default(now())
+  committedAt        DateTime?
+  revertedAt         DateTime?
+  version            Int            @default(0)
+
+  rows         ImportRow[]
+  observations MetricObservation[] @relation("BatchObservations")
+
+  @@unique([workspaceId, id])
+  @@index([workspaceId, createdAt])
+  @@map("import_batch")
+}
+
+enum ImportRowStatus {
+  ACCEPTED
+  REJECTED
+  SKIPPED
+}
+
+/// Every source row is kept with its outcome (INV-14).
+model ImportRow {
+  id          String          @id @default(uuid(7)) @db.Uuid
+  workspaceId String
+  workspace   Organization    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  batchId     String          @db.Uuid
+  batch       ImportBatch     @relation(fields: [workspaceId, batchId], references: [workspaceId, id], onDelete: Cascade)
+  rowNumber   Int
+  raw         Json
+  status      ImportRowStatus
+  reason      String?
+  errors      Json?
+  normalized  Json?
+
+  @@unique([batchId, rowNumber])
+  @@map("import_row")
+}
+
+/// Saved column mappings, matched to new files by header signature.
+model MappingTemplate {
+  id              String       @id @default(uuid(7)) @db.Uuid
+  workspaceId     String
+  workspace       Organization @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  name            String
+  adapterId       String
+  headerSignature String
+  mapping         Json
+  createdById     String
+  createdAt       DateTime     @default(now())
+
+  @@unique([workspaceId, name])
+  @@index([workspaceId, headerSignature])
+  @@map("mapping_template")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Files, audit, outbox, operations
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum FilePurpose {
+  IMPORT_SOURCE
+  REPORT_PDF
+  EXPORT
+}
+
+model FileObject {
+  id            String       @id @default(uuid(7)) @db.Uuid
+  workspaceId   String
+  workspace     Organization @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  storageDriver String       @default("local")
+  storageKey    String
+  originalName  String
+  detectedMime  String
+  sizeBytes     Int
+  sha256        String
+  purpose       FilePurpose
+  uploadedById  String
+  createdAt     DateTime     @default(now())
+  deleteAfter   DateTime?
+
+  importBatches ImportBatch[]
+
+  @@unique([workspaceId, id])
+  @@map("file_object")
+}
+
+enum ActorType {
+  USER
+  API_CREDENTIAL
+  SYSTEM
+}
+
+/// Append-only. UPDATE/DELETE blocked by trigger (except workspace cascade).
+model AuditEvent {
+  id          String       @id @default(uuid(7)) @db.Uuid
+  workspaceId String
+  workspace   Organization @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  actorType   ActorType
+  actorId     String?
+  action      String
+  entityType  String
+  entityId    String?
+  summary     String
+  changes     Json?
+  requestId   String?
+  createdAt   DateTime     @default(now())
+
+  @@index([workspaceId, createdAt])
+  @@map("audit_event")
+}
+
+/// Transactional outbox: written in the same transaction as the domain change.
+model OutboxEvent {
+  id            String       @id @default(uuid(7)) @db.Uuid
+  workspaceId   String
+  workspace     Organization @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  type          String
+  schemaVersion Int          @default(1)
+  aggregateType String
+  aggregateId   String
+  payload       Json
+  occurredAt    DateTime     @default(now())
+  dispatchedAt  DateTime?
+
+  @@index([dispatchedAt])
+  @@map("outbox_event")
+}
+
+model WorkerHeartbeat {
+  id         String   @id
+  lastSeenAt DateTime
+
+  @@map("worker_heartbeat")
+}
